@@ -94,7 +94,7 @@ TEST_CASE("property B: an enabled sink detects iff noise >= its threshold", "[si
   }
 }
 
-TEST_CASE("property C: exfil's fast/slow tradeoff holds for any threshold in (0, 100]",
+TEST_CASE("property C: exfil's fast/slow tradeoff holds for any threshold from 1 to 100",
           "[sim][detection]") {
   for (int threshold : {1, 50, 100}) {
     World w = build_front_door();

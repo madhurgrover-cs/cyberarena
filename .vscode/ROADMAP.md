@@ -25,28 +25,28 @@ Status legend: [x] done · [~] in progress / partial · [ ] not started
 
 ## STEP 0 — Repo hygiene (do first, before any long run)
 
-- [ ] `git init`; add `.gitignore` (ignore `build/`, editor files); commit the
+- [x] `git init`; add `.gitignore` (ignore `build/`, editor files); commit the
       current tree as the baseline.
       Check: `git status` clean except intended files; `build/` untracked.
 
 ## STEP 1 — Unblock the build (small, mechanical)
 
-- [ ] Create `tools/arena_cli.cpp`. A minimal stub that compiles and links is
+- [x] Create `tools/arena_cli.cpp`. A minimal stub that compiles and links is
       fine for now (real narrative output comes in STEP 4). It must at least
       build as the target `CMakeLists.txt` already declares.
       Check: `cmake -S . -B build -G Ninja` configures with no missing-file
       error.
-- [ ] Create `tests/match/engine_tests.cpp`. May start as an empty Catch2 file
+- [x] Create `tests/match/engine_tests.cpp`. May start as an empty Catch2 file
       (one trivial `TEST_CASE` that passes) so the target builds; real tests
       come in STEP 3.
       Check: target builds; `arena_tests` runs.
-- [ ] Fix the CTest name bug: the test name containing `(0, 100]` in
+- [x] Fix the CTest name bug: the test name containing `(0, 100]` in
       `tests/sim/detection_tests.cpp:97` has an unmatched `]` that breaks
       CTest discovery. Rename it so brackets are balanced (e.g. "for any
       threshold in the open-closed range 0 to 100").
       Check: `ctest --test-dir build` lists all tests individually and the
       merged-bogus-entry failure is gone; direct `arena_tests` still green.
-- [ ] Clean configure + full build + both test runners green.
+- [x] Clean configure + full build + both test runners green.
       Check: CTest count == direct Catch2 count; zero warnings.
       → COMMIT: "phase4a step1: unblock build, fix ctest discovery"
 
