@@ -65,19 +65,85 @@ int well_known_port(const std::string& service) {
   return -1;
 }
 
-bool firewall_allows(const World& w, const std::string& host_id, int port, std::string& detail) {
+std::string join_path(const std::vector<std::string>& path) {
+  std::string s;
+  for (size_t i = 0; i < path.size(); ++i) s += (i ? " -> " : "") + path[i];
+  return s;
+}
+
+// Phase 4b (SPEC_SIM.md §2b): the "reachable" row of a remote attacker
+// action - a link path from the vantage's segment to the target's.
+bool reachable_from_vantage(const World& w, const Host* h, std::string& detail) {
+  const std::string& from = w.vantage.host;
+  if (!h) {
+    detail = "host not reachable (or unknown)";
+    return false;
+  }
+  const std::vector<std::string> path = w.segment_path(w.segment_of(from), h->segment);
+  detail = path.empty() ? "host not reachable: no link path from " + from + " to " + h->id
+                        : h->id + " reachable from " + from + " (path " + join_path(path) + ")";
+  return !path.empty();
+}
+
+// Traffic from the vantage to host `to` on `port`, checked at every segment
+// boundary on the path (SPEC_SIM.md §4). Rules match the traffic's origin and
+// final target, so the first matching rule decides at every boundary; with
+// no match each boundary applies its default: leaving the internet = deny,
+// internal = allow. A target in the vantage's own segment crosses none.
+bool firewall_allows(const World& w, const Host& to, int port, std::string& detail) {
+  const std::string& from = w.vantage.host;
+  const std::string src = "from " + from + ": ";
   if (port < 0) {
-    detail = "unknown service has no well-known port -- treated as blocked";
+    detail = src + "unknown service has no well-known port -- treated as blocked";
     return false;
   }
-  const FirewallRule* r = w.match_firewall_rule("internet", host_id, port);
-  if (!r) {
-    detail = "no matching rule for " + host_id + ":" + std::to_string(port) + " -- default deny";
-    return false;
+  const std::vector<std::string> path = w.segment_path(w.segment_of(from), to.segment);
+  if (path.size() < 2) {
+    detail = src + "same segment as " + to.id + ", no firewall boundary";
+    return true;
   }
-  detail = std::string(r->allow ? "allowed" : "denied") + " by rule (" + r->src + " -> " + r->dst +
-          ":" + (r->port ? std::to_string(*r->port) : "any") + ")";
-  return r->allow;
+  const std::string flow = from + " -> " + to.id + ":" + std::to_string(port);
+  if (const FirewallRule* r = w.match_firewall_rule(from, to.id, port)) {
+    detail = src + (r->allow ? "allowed" : "denied") + " by rule (" + r->src + " -> " + r->dst + ":" +
+             (r->port ? std::to_string(*r->port) : "any") + ") at " + path[0] + " -> " + path[1];
+    return r->allow;
+  }
+  for (size_t i = 0; i + 1 < path.size(); ++i)
+    if (path[i] == "internet") {
+      detail = src + "no rule for " + flow + " -- default deny at the internet boundary (" + path[i] + " -> " +
+               path[i + 1] + ")";
+      return false;
+    }
+  detail = src + "no rule for " + flow + " -- internal traffic allowed by default (" + join_path(path) + ")";
+  return true;
+}
+
+// What scan shows: the vantage itself, or a host with a link path from the
+// vantage whose firewall lets at least one of its service ports through.
+bool visible_from_vantage(const World& w, const Host& h) {
+  if (h.id == w.vantage.host) return true;
+  std::string ignored;
+  if (!reachable_from_vantage(w, &h, ignored)) return false;
+  for (const auto& svc : h.services)
+    if (firewall_allows(w, h, svc.port, ignored)) return true;
+  return false;
+}
+
+// Outbound (host -> internet) check for exfil. First matching any-port rule
+// wins; unlike inbound, egress is default-ALLOW (see SPEC_SIM.md §4).
+bool egress_allows(const World& w, const Host& h, std::string& detail) {
+  for (const auto& r : w.firewall_rules) {
+    if (r.port.has_value()) continue;
+    const bool src_ok = r.src == "any" || r.src == h.id || r.src == h.segment;
+    const bool dst_ok = r.dst == "any" || r.dst == "internet";
+    if (src_ok && dst_ok) {
+      detail = std::string(r.allow ? "egress allowed" : "egress denied") + " by rule (" + r.src + " -> " +
+               r.dst + ":any)";
+      return r.allow;
+    }
+  }
+  detail = "no egress rule for " + h.id + " -> internet -- default allow";
+  return true;
 }
 
 // ---------------------------------------------------------------------------
@@ -104,7 +170,7 @@ DetectionOutcome detect(World& w, std::string kind, std::string host, std::strin
   e.kind = std::move(kind);
   e.host = std::move(host);
   e.service = std::move(service);
-  e.source = "internet";
+  e.source = w.vantage.host; // where the attacker acted from (Phase 4b)
 
   if (always_observable) {
     e.confidence = 100;
@@ -148,12 +214,20 @@ Resolution resolve_scan(World& w, const ActionCall& call) {
     if (s.id != segment && w.graph_reachable(segment, s.id)) reachable_segments.push_back(s.id);
   std::sort(reachable_segments.begin(), reachable_segments.end());
 
+  // Phase 4b: only hosts visible from the vantage - the inside of the network
+  // is invisible from outside (SPEC_SIM.md §4).
   std::vector<Value> found;
+  std::string hidden;
   for (const auto& h : w.hosts) {
-    if (std::find(reachable_segments.begin(), reachable_segments.end(), h.segment) !=
+    if (std::find(reachable_segments.begin(), reachable_segments.end(), h.segment) ==
         reachable_segments.end())
-      found.push_back(Value::make_handle("host", h.handle_id));
+      continue;
+    if (visible_from_vantage(w, h)) found.push_back(Value::make_handle("host", h.handle_id));
+    else hidden += (hidden.empty() ? "" : ", ") + h.id;
   }
+  res.trace.push_back({"visible", true,
+                       "from " + w.vantage.host + ": " + std::to_string(found.size()) + " host(s) visible" +
+                           (hidden.empty() ? std::string() : "; hidden: " + hidden)});
   std::sort(found.begin(), found.end(),
            [](const Value& a, const Value& b) { return a.as_handle().id < b.as_handle().id; });
   res.result = Value::make_list(found);
@@ -180,21 +254,22 @@ Resolution resolve_probe(World& w, const ActionCall& call) {
     return res;
   };
 
-  const bool reach = h && w.reachable_from_internet(host_id);
-  res.trace.push_back(
-      {"reachable", reach, reach ? host_id + " is reachable" : "host not reachable (or unknown)"});
+  std::string reach_detail;
+  const bool reach = reachable_from_vantage(w, h, reach_detail);
+  res.trace.push_back({"reachable", reach, reach_detail});
   if (!reach) return finish(false, "unreachable", {});
 
   std::string fwdetail;
-  const bool fw = firewall_allows(w, host_id, well_known_port(service_name), fwdetail);
+  const bool fw = firewall_allows(w, *h, well_known_port(service_name), fwdetail);
   res.trace.push_back({"firewall", fw, fwdetail});
   if (!fw) return finish(false, fwdetail, {});
 
   Service* svc = w.find_service(*h, service_name);
-  const bool svc_ok = svc != nullptr;
+  const bool svc_ok = svc != nullptr && svc->up;
   res.trace.push_back({"service_exists", svc_ok,
                        svc_ok ? "found " + service_name + " on " + host_id
-                             : "no service '" + service_name + "' on " + host_id});
+                       : svc  ? "service '" + service_name + "' on " + host_id + " is down (being patched)"
+                              : "no service '" + service_name + "' on " + host_id});
   if (!svc_ok) return finish(false, "no such service", {});
 
   std::vector<std::pair<std::string, Value>> fields;
@@ -203,7 +278,7 @@ Resolution resolve_probe(World& w, const ActionCall& call) {
   return finish(true, "probed " + service_name + " on " + host_id, std::move(fields));
 }
 
-Resolution resolve_exploit(World& w, const ActionCall& call) {
+Resolution resolve_exploit(World& w, const ActionCall& call, bool apply) {
   Resolution res;
   res.tick_cost = 2;
   Host* h = call.args.empty() ? nullptr : resolve_host_arg(w, call.args[0]);
@@ -219,17 +294,18 @@ Resolution resolve_exploit(World& w, const ActionCall& call) {
     return res;
   };
 
-  const bool reach = h && w.reachable_from_internet(host_id);
-  res.trace.push_back(
-      {"reachable", reach, reach ? host_id + " is reachable" : "host not reachable (or unknown)"});
+  std::string reach_detail;
+  const bool reach = reachable_from_vantage(w, h, reach_detail);
+  res.trace.push_back({"reachable", reach, reach_detail});
   if (!reach) return finish(false, "unreachable");
 
   // "vulnerable" combines service-exists and vuln-matches into one row - see
   // SPEC_SIM.md §4, matching the phase prompt's own worked trace example
   // exactly (reachable, vulnerable, firewall, detected).
   Service* svc = w.find_service(*h, service_name);
-  const bool vulnerable = svc && svc->vuln.has_value() && *svc->vuln == vuln;
+  const bool vulnerable = svc && svc->up && svc->vuln.has_value() && *svc->vuln == vuln;
   const std::string vdetail = !svc                    ? "no service '" + service_name + "' on " + host_id
+                             : !svc->up               ? "service '" + service_name + "' is down (being patched)"
                              : !svc->vuln.has_value() ? "service '" + service_name + "' has no known vuln"
                              : vulnerable             ? "vulnerable to '" + vuln + "'"
                                                        : "vuln mismatch (host needs '" + *svc->vuln + "')";
@@ -237,22 +313,24 @@ Resolution resolve_exploit(World& w, const ActionCall& call) {
   if (!vulnerable) return finish(false, vdetail);
 
   std::string fwdetail;
-  const bool fw = firewall_allows(w, host_id, svc->port, fwdetail);
+  const bool fw = firewall_allows(w, *h, svc->port, fwdetail);
   res.trace.push_back({"firewall", fw, fwdetail});
   if (!fw) return finish(false, fwdetail);
 
-  h->compromised_state = CompromiseState::Compromised;
-  Session s;
-  s.id = w.next_session_id();
-  s.host = host_id;
-  s.user = "www-data";
-  s.privilege = "user";
-  s.established_by = "exploit";
-  w.sessions.push_back(s);
+  if (apply) {
+    h->compromised_state = CompromiseState::Compromised;
+    Session s;
+    s.id = w.next_session_id();
+    s.host = host_id;
+    s.user = "www-data";
+    s.privilege = "user";
+    s.established_by = "exploit";
+    w.sessions.push_back(s);
+  }
   return finish(true, "exploited " + service_name + " on " + host_id);
 }
 
-Resolution resolve_login(World& w, const ActionCall& call) {
+Resolution resolve_login(World& w, const ActionCall& call, bool apply) {
   Resolution res;
   res.tick_cost = 1;
   Host* h = call.args.empty() ? nullptr : resolve_host_arg(w, call.args[0]);
@@ -273,21 +351,22 @@ Resolution resolve_login(World& w, const ActionCall& call) {
     return res;
   };
 
-  const bool reach = h && w.reachable_from_internet(host_id);
-  res.trace.push_back(
-      {"reachable", reach, reach ? host_id + " is reachable" : "host not reachable (or unknown)"});
+  std::string reach_detail;
+  const bool reach = reachable_from_vantage(w, h, reach_detail);
+  res.trace.push_back({"reachable", reach, reach_detail});
   if (!reach) return fail("unreachable");
 
   std::string fwdetail;
-  const bool fw = firewall_allows(w, host_id, well_known_port(service_name), fwdetail);
+  const bool fw = firewall_allows(w, *h, well_known_port(service_name), fwdetail);
   res.trace.push_back({"firewall", fw, fwdetail});
   if (!fw) return fail(fwdetail);
 
   Service* svc = w.find_service(*h, service_name);
-  const bool svc_ok = svc != nullptr;
+  const bool svc_ok = svc != nullptr && svc->up;
   res.trace.push_back({"service_exists", svc_ok,
                        svc_ok ? "found " + service_name + " on " + host_id
-                             : "no service '" + service_name + "' on " + host_id});
+                       : svc  ? "service '" + service_name + "' on " + host_id + " is down (being patched)"
+                              : "no service '" + service_name + "' on " + host_id});
   if (!svc_ok) return fail("no such service");
 
   const bool acct_ok =
@@ -305,13 +384,15 @@ Resolution resolve_login(World& w, const ActionCall& call) {
                               : "credential is not valid on " + service_name});
   if (!cred_ok) return fail("invalid credential for " + service_name);
 
-  Session s;
-  s.id = w.next_session_id();
-  s.host = host_id;
-  s.user = cred->user;
-  s.privilege = "user";
-  s.established_by = "login";
-  w.sessions.push_back(s);
+  if (apply) {
+    Session s;
+    s.id = w.next_session_id();
+    s.host = host_id;
+    s.user = cred->user;
+    s.privilege = "user";
+    s.established_by = "login";
+    w.sessions.push_back(s);
+  }
   res.result = result_value(true, false, "logged into " + service_name + " on " + host_id);
   return res;
 }
@@ -322,15 +403,17 @@ Resolution resolve_loot(World& w, const ActionCall& call) {
   Host* h = call.args.empty() ? nullptr : resolve_host_arg(w, call.args[0]);
   const std::string host_id = h ? h->id : std::string();
 
+  // Through the session on the target, over its own path to the internet - not from the vantage.
   const bool reach = h && w.reachable_from_internet(host_id);
-  res.trace.push_back(
-      {"reachable", reach, reach ? host_id + " is reachable" : "host not reachable (or unknown)"});
+  res.trace.push_back({"reachable", reach,
+                       reach ? host_id + " has a path to the internet" : "host not reachable (or unknown)"});
   if (!reach) {
     res.result = Value::make_handle("credential", -1);
     return res;
   }
 
-  const bool has_session = !w.sessions_on(host_id).empty();
+  const std::vector<long long> sessions = w.sessions_on(host_id);
+  const bool has_session = !sessions.empty();
   res.trace.push_back({"has_session", has_session,
                        has_session ? "an active session exists on " + host_id
                                   : "no foothold on " + host_id});
@@ -338,6 +421,7 @@ Resolution resolve_loot(World& w, const ActionCall& call) {
     res.result = Value::make_handle("credential", -1);
     return res;
   }
+  res.session = sessions.front(); // Phase 4b: depends on this specific session
 
   const bool has_decoy = std::any_of(h->files.begin(), h->files.end(), [](const File& f) { return f.is_decoy; });
   if (has_decoy) {
@@ -372,20 +456,31 @@ Resolution resolve_exfil(World& w, const ActionCall& call) {
   if (rate != "fast" && rate != "slow") rate = "fast";
   res.tick_cost = (rate == "slow") ? 5 : 1;
 
+  // Through the session on the target, over its own path to the internet - not from the vantage.
   const bool reach = h && w.reachable_from_internet(host_id);
-  res.trace.push_back(
-      {"reachable", reach, reach ? host_id + " is reachable" : "host not reachable (or unknown)"});
+  res.trace.push_back({"reachable", reach,
+                       reach ? host_id + " has a path to the internet" : "host not reachable (or unknown)"});
   if (!reach) {
     res.result = result_value(false, false, "unreachable");
     return res;
   }
 
-  const bool has_session = !w.sessions_on(host_id).empty();
+  const std::vector<long long> sessions = w.sessions_on(host_id);
+  const bool has_session = !sessions.empty();
   res.trace.push_back({"has_session", has_session,
                        has_session ? "an active session exists on " + host_id
                                   : "no foothold on " + host_id});
   if (!has_session) {
     res.result = result_value(false, false, "no foothold");
+    return res;
+  }
+  res.session = sessions.front(); // Phase 4b: depends on this specific session
+
+  std::string egdetail;
+  const bool egress = egress_allows(w, *h, egdetail);
+  res.trace.push_back({"egress", egress, egdetail});
+  if (!egress) {
+    res.result = result_value(false, false, egdetail);
     return res;
   }
 
@@ -406,6 +501,42 @@ Resolution resolve_exfil(World& w, const ActionCall& call) {
   res.events.push_back(d.event);
   res.trace.push_back(d.row);
   res.result = result_value(true, d.event.observed, "exfiltrated " + file_name + " (" + rate + ")");
+  return res;
+}
+
+// pivot(h) - Phase 4b (SPEC_SIM.md §2b): the attacker starts acting from h.
+// Needs a live session on h, reached (like loot) over h's own path to the
+// internet. Low noise; the lateral_movement event is keyed (h, "network").
+Resolution resolve_pivot(World& w, const ActionCall& call, bool apply) {
+  Resolution res;
+  res.tick_cost = 1;
+  Host* h = call.args.empty() ? nullptr : resolve_host_arg(w, call.args[0]);
+  const std::string host_id = h ? h->id : std::string();
+
+  const bool reach = h && w.reachable_from_internet(host_id);
+  res.trace.push_back({"reachable", reach,
+                       reach ? host_id + " has a path to the internet" : "host not reachable (or unknown)"});
+  if (!reach) {
+    res.result = result_value(false, false, "unreachable");
+    return res;
+  }
+
+  const std::vector<long long> sessions = w.sessions_on(host_id);
+  const bool has_session = !sessions.empty();
+  res.trace.push_back({"has_session", has_session,
+                       has_session ? "session " + std::to_string(sessions.front()) + " on " + host_id
+                                   : "no foothold on " + host_id});
+  if (!has_session) {
+    res.result = result_value(false, false, "no foothold on " + host_id);
+    return res;
+  }
+  res.session = sessions.front();
+
+  if (apply) w.vantage = Vantage{host_id, sessions.front(), ""};
+  auto d = detect(w, "lateral_movement", host_id, "network", 10, false);
+  res.events.push_back(d.event);
+  res.trace.push_back(d.row);
+  res.result = result_value(true, d.event.observed, "now acting from " + host_id);
   return res;
 }
 
@@ -439,7 +570,7 @@ Resolution resolve_open(World& w, const ActionCall& call) {
   bool open = false;
   if (h) {
     for (const auto& s : h->services)
-      if (s.exposed && s.port == port) { open = true; break; }
+      if (s.exposed && s.up && s.port == port) { open = true; break; }
   }
   res.result = Value::boolean(open);
   return res;
@@ -449,7 +580,7 @@ Resolution resolve_open(World& w, const ActionCall& call) {
 // Defender actions - no detection row; defenders aren't surveilled here.
 // ---------------------------------------------------------------------------
 
-Resolution resolve_setrule(World& w, const ActionCall& call, bool allow) {
+Resolution resolve_setrule(World& w, const ActionCall& call, bool allow, bool apply) {
   Resolution res;
   res.tick_cost = 1;
   FirewallRule r;
@@ -457,7 +588,7 @@ Resolution resolve_setrule(World& w, const ActionCall& call, bool allow) {
   r.dst = call.args.size() > 1 ? resolve_endpoint_id(w, call.args[1]) : "any";
   r.port = call.args.size() > 2 ? parse_port(call.args[2]) : std::nullopt;
   r.allow = allow;
-  w.firewall_rules.push_back(r);
+  if (apply) w.firewall_rules.push_back(r);
   res.trace.push_back({"rule_added", true,
                        std::string(allow ? "allow " : "deny ") + r.src + " -> " + r.dst + ":" +
                            (r.port ? std::to_string(*r.port) : "any")});
@@ -465,7 +596,7 @@ Resolution resolve_setrule(World& w, const ActionCall& call, bool allow) {
   return res;
 }
 
-Resolution resolve_patch(World& w, const ActionCall& call) {
+Resolution resolve_patch(World& w, const ActionCall& call, bool apply) {
   Resolution res;
   res.tick_cost = 1;
   Host* h = call.args.empty() ? nullptr : resolve_host_arg(w, call.args[0]);
@@ -476,12 +607,17 @@ Resolution resolve_patch(World& w, const ActionCall& call) {
   res.trace.push_back({"service_exists", ok,
                        ok ? "found " + service_name + " on " + host_id
                          : "no service '" + service_name + "' on " + host_id});
-  if (ok) svc->vuln.reset();
+  // Start-phase exception (SPEC_SIM.md §4): the service is down for the whole patch window.
+  if (ok && !apply) svc->up = false;
+  if (ok && apply) {
+    svc->vuln.reset();
+    svc->up = true;
+  }
   res.result = result_value(ok, false, ok ? "patched " + service_name : "no such service");
   return res;
 }
 
-Resolution resolve_remove(World& w, const ActionCall& call) {
+Resolution resolve_remove(World& w, const ActionCall& call, bool apply) {
   Resolution res;
   res.tick_cost = 1;
   Host* h = call.args.empty() ? nullptr : resolve_host_arg(w, call.args[0]);
@@ -490,7 +626,11 @@ Resolution resolve_remove(World& w, const ActionCall& call) {
   bool found = false;
   if (h) {
     for (auto it = h->files.begin(); it != h->files.end(); ++it) {
-      if (it->name == file_name) { h->files.erase(it); found = true; break; }
+      if (it->name == file_name) {
+        if (apply) h->files.erase(it);
+        found = true;
+        break;
+      }
     }
   }
   res.trace.push_back({"file_exists", found,
@@ -500,7 +640,7 @@ Resolution resolve_remove(World& w, const ActionCall& call) {
   return res;
 }
 
-Resolution resolve_enable_logging(World& w, const ActionCall& call) {
+Resolution resolve_enable_logging(World& w, const ActionCall& call, bool apply) {
   Resolution res;
   res.tick_cost = 1;
   Host* h = call.args.empty() ? nullptr : resolve_host_arg(w, call.args[0]);
@@ -514,7 +654,7 @@ Resolution resolve_enable_logging(World& w, const ActionCall& call) {
     threshold = static_cast<int>(call.args[2].as_int());
   const bool ok = h != nullptr;
   res.trace.push_back({"host_exists", ok, ok ? "found " + host_id : "no such host"});
-  if (ok) {
+  if (ok && apply) {
     bool found = false;
     for (auto& sink : w.log_sinks) {
       if (sink.host == host_id && sink.service == service_name) {
@@ -531,7 +671,7 @@ Resolution resolve_enable_logging(World& w, const ActionCall& call) {
   return res;
 }
 
-Resolution resolve_plant_decoy(World& w, const ActionCall& call) {
+Resolution resolve_plant_decoy(World& w, const ActionCall& call, bool apply) {
   Resolution res;
   res.tick_cost = 1;
   Host* h = call.args.empty() ? nullptr : resolve_host_arg(w, call.args[0]);
@@ -539,7 +679,7 @@ Resolution resolve_plant_decoy(World& w, const ActionCall& call) {
   const std::string file_name = call.args.size() > 1 ? call.args[1].as_str() : std::string();
   const bool ok = h != nullptr;
   res.trace.push_back({"host_exists", ok, ok ? "found " + host_id : "no such host"});
-  if (ok) h->files.push_back(File{file_name, "low", true});
+  if (ok && apply) h->files.push_back(File{file_name, "low", true});
   res.result = result_value(ok, false, ok ? "decoy '" + file_name + "' planted on " + host_id : "no such host");
   return res;
 }
@@ -572,17 +712,21 @@ Resolution resolve_inspect(World& w, const ActionCall& call) {
   return res;
 }
 
-Resolution resolve_block(World& w, const ActionCall& call) {
+Resolution resolve_block(World& w, const ActionCall& call, bool apply) {
   Resolution res;
   res.tick_cost = 1;
   const std::string source = call.args.empty() ? "any" : resolve_endpoint_id(w, call.args[0]);
-  w.firewall_rules.push_back(FirewallRule{source, "any", std::nullopt, false});
-  res.trace.push_back({"rule_added", true, "blanket block of " + source});
+  // Inserted at the FRONT so it overrides earlier allows (first-match-wins),
+  // and in both directions so it also cuts outbound traffic to `source`.
+  if (apply)
+    w.firewall_rules.insert(w.firewall_rules.begin(), {FirewallRule{source, "any", std::nullopt, false},
+                                                       FirewallRule{"any", source, std::nullopt, false}});
+  res.trace.push_back({"rule_added", true, "blanket block of " + source + " (both directions)"});
   res.result = result_value(true, false, "blocked " + source);
   return res;
 }
 
-Resolution resolve_kill_session(World& w, const ActionCall& call) {
+Resolution resolve_kill_session(World& w, const ActionCall& call, bool apply) {
   Resolution res;
   res.tick_cost = 1;
   Session* s = nullptr;
@@ -592,18 +736,18 @@ Resolution resolve_kill_session(World& w, const ActionCall& call) {
   const bool ok = s && s->alive;
   res.trace.push_back(
       {"session_exists", ok, ok ? "found session " + std::to_string(s->id) : "no such session"});
-  if (ok) s->alive = false;
+  if (ok && apply) s->alive = false;
   res.result = result_value(ok, false, ok ? "session killed" : "no such session");
   return res;
 }
 
-Resolution resolve_isolate(World& w, const ActionCall& call) {
+Resolution resolve_isolate(World& w, const ActionCall& call, bool apply) {
   Resolution res;
   res.tick_cost = 1;
   Host* h = call.args.empty() ? nullptr : resolve_host_arg(w, call.args[0]);
   const bool ok = h != nullptr;
   res.trace.push_back({"host_exists", ok, ok ? "found " + h->id : "no such host"});
-  if (ok) {
+  if (ok && apply) {
     const std::string seg = h->segment;
     w.links.erase(std::remove_if(w.links.begin(), w.links.end(),
                                  [&](const Link& l) { return l.a == seg || l.b == seg; }),
@@ -613,18 +757,18 @@ Resolution resolve_isolate(World& w, const ActionCall& call) {
   return res;
 }
 
-Resolution resolve_backup(World& w, const ActionCall& call) {
+Resolution resolve_backup(World& w, const ActionCall& call, bool apply) {
   Resolution res;
   res.tick_cost = 1;
   Host* h = call.args.empty() ? nullptr : resolve_host_arg(w, call.args[0]);
   const bool ok = h != nullptr;
   res.trace.push_back({"host_exists", ok, ok ? "found " + h->id : "no such host"});
-  if (ok) w.backups[h->id] = h->files;
+  if (ok && apply) w.backups[h->id] = h->files;
   res.result = result_value(ok, false, ok ? "backed up " + h->id : "no such host");
   return res;
 }
 
-Resolution resolve_restore(World& w, const ActionCall& call) {
+Resolution resolve_restore(World& w, const ActionCall& call, bool apply) {
   Resolution res;
   res.tick_cost = 1;
   Host* h = call.args.empty() ? nullptr : resolve_host_arg(w, call.args[0]);
@@ -643,10 +787,12 @@ Resolution resolve_restore(World& w, const ActionCall& call) {
     res.result = result_value(false, false, "no backup found");
     return res;
   }
-  h->files = it->second;
-  for (auto& s : w.sessions)
-    if (s.host == host_id) s.alive = false;
-  h->compromised_state = CompromiseState::Clean;
+  if (apply) {
+    h->files = it->second;
+    for (auto& s : w.sessions)
+      if (s.host == host_id) s.alive = false;
+    h->compromised_state = CompromiseState::Clean;
+  }
   res.result = result_value(true, false, "restored " + host_id);
   return res;
 }
@@ -669,54 +815,41 @@ Resolution resolve_wait(const ActionCall& call) {
       !call.args.empty() && call.args[0].kind() == ValueKind::Int ? call.args[0].as_int() : 0;
   res.tick_cost = static_cast<int>(n);
   res.trace.push_back(
-      {"waited", true, "waited " + std::to_string(n) + " ticks (not yet consumed -- see Phase 4)"});
+      {"waited", true, "waited " + std::to_string(n) + " ticks (consumed by the match scheduler)"});
   res.result = Value::nil();
   return res;
 }
 
 } // namespace
 
-Resolution resolve(World& world, Role role, const ActionCall& call, Rng& rng) {
-  // Role legality is already enforced by the checker before any program
-  // runs (core/lang/checker.cpp) - by the time an ActionCall reaches here,
-  // its name is guaranteed legal for the role that issued it, so dispatch
-  // only needs the name. `role` is kept in the signature per the resolver
-  // contract (SPEC_SIM.md); nothing here currently branches on it.
-  //
-  // `rng` is likewise kept in the signature (and the seed threaded through
-  // by every caller) for contract fidelity and possible future use, but as
-  // of Phase 4a nothing in resolve() consults it: detection became a
-  // deterministic threshold comparison (see detect(), above), which was the
-  // only place noise/randomness ever fed a decision. A resolve() call is
-  // therefore now fully determined by World state and the call itself - see
-  // reviews/phase4a-review.md's determinism tests, which vary the seed and
-  // assert the outcome does not change.
-  (void)role;
-  (void)rng;
+namespace {
+
+Resolution dispatch(World& world, const ActionCall& call, bool apply) {
   const std::string& n = call.name;
 
   if (n == "scan") return resolve_scan(world, call);
   if (n == "probe") return resolve_probe(world, call);
-  if (n == "exploit") return resolve_exploit(world, call);
-  if (n == "login") return resolve_login(world, call);
+  if (n == "exploit") return resolve_exploit(world, call, apply);
+  if (n == "login") return resolve_login(world, call, apply);
   if (n == "loot") return resolve_loot(world, call);
   if (n == "exfil") return resolve_exfil(world, call);
+  if (n == "pivot") return resolve_pivot(world, call, apply);
   if (n == "find") return resolve_find(world, call);
   if (n == "open") return resolve_open(world, call);
 
-  if (n == "deny") return resolve_setrule(world, call, false);
-  if (n == "allow") return resolve_setrule(world, call, true);
-  if (n == "patch") return resolve_patch(world, call);
-  if (n == "remove") return resolve_remove(world, call);
-  if (n == "enable_logging") return resolve_enable_logging(world, call);
-  if (n == "plant_decoy") return resolve_plant_decoy(world, call);
+  if (n == "deny") return resolve_setrule(world, call, false, apply);
+  if (n == "allow") return resolve_setrule(world, call, true, apply);
+  if (n == "patch") return resolve_patch(world, call, apply);
+  if (n == "remove") return resolve_remove(world, call, apply);
+  if (n == "enable_logging") return resolve_enable_logging(world, call, apply);
+  if (n == "plant_decoy") return resolve_plant_decoy(world, call, apply);
   if (n == "investigate") return resolve_investigate(call);
   if (n == "inspect") return resolve_inspect(world, call);
-  if (n == "block") return resolve_block(world, call);
-  if (n == "kill_session") return resolve_kill_session(world, call);
-  if (n == "isolate") return resolve_isolate(world, call);
-  if (n == "backup") return resolve_backup(world, call);
-  if (n == "restore") return resolve_restore(world, call);
+  if (n == "block") return resolve_block(world, call, apply);
+  if (n == "kill_session") return resolve_kill_session(world, call, apply);
+  if (n == "isolate") return resolve_isolate(world, call, apply);
+  if (n == "backup") return resolve_backup(world, call, apply);
+  if (n == "restore") return resolve_restore(world, call, apply);
 
   if (n == "log") return resolve_log();
   if (n == "wait") return resolve_wait(call);
@@ -724,6 +857,101 @@ Resolution resolve(World& world, Role role, const ActionCall& call, Rng& rng) {
   Resolution res;
   res.trace.push_back({"known_action", false, "resolver has no handler for '" + n + "'"});
   res.result = Value::nil();
+  return res;
+}
+
+// The first failed precondition row, ignoring the "detected" property row.
+const TraceRow* first_failed_check(const Resolution& r) {
+  for (const auto& row : r.trace)
+    if (!row.passed && row.check != "detected") return &row;
+  return nullptr;
+}
+
+// Phase 4b (SPEC_SIM.md §2b): attacker actions evaluated from the vantage.
+bool acts_from_vantage(const std::string& n) {
+  return n == "scan" || n == "probe" || n == "exploit" || n == "login";
+}
+
+// "Vantage still valid" and "session still alive": why the specific session
+// an in-flight action depends on is gone, or "" if it isn't.
+std::string dependency_problem(const World& w, const Resolution& res) {
+  if (!res.vantage.empty()) {
+    if (res.vantage == w.vantage.host) return "";
+    const std::string why = w.vantage_problem(res.vantage, res.session);
+    return "vantage lost (" + (why.empty() ? "vantage changed" : why) + ")";
+  }
+  const Session* s = w.session_by_handle(res.session);
+  if (s && !s->alive) return "no foothold on " + s->host + " (session " + std::to_string(s->id) + " is gone)";
+  return "";
+}
+
+} // namespace
+
+// Role legality is already enforced by the checker, so dispatch needs only
+// the name; `role` and `rng` stay in the signatures per the resolver contract
+// (SPEC_SIM.md). Nothing consults `rng`: detection is a deterministic
+// threshold, so a resolution is fully determined by World state and the call.
+Resolution start_action(World& world, Role role, const ActionCall& call, Rng& rng) {
+  (void)rng;
+  const bool remote = role == Role::Attacker && acts_from_vantage(call.name);
+  Resolution res = dispatch(world, call, /*apply=*/false);
+  if (!remote) return res;
+  res.vantage = world.vantage.host;
+  res.session = world.vantage.session;
+  // A vantage lost since the attacker last acted is reported once, here. (A
+  // note, not a world effect: it changes nothing any check reads.)
+  if (!world.vantage.lost.empty()) {
+    res.trace.insert(res.trace.begin(),
+                     {"vantage", true, "acting from internet (vantage on " + world.vantage.lost + " lost)"});
+    world.vantage.lost.clear();
+  }
+  return res;
+}
+
+bool recheck_action(World& world, Role role, const ActionCall& call, Resolution& res, int tick) {
+  (void)role;
+  if (first_failed_check(res)) return false; // failed at start: no effects, result already final
+  // Re-run the same checks against the world as it is NOW (apply=false: no
+  // effects); the opponent may have isolated, blocked, killed a session or
+  // patched in the meantime. Events belong to START only, so they're dropped.
+  // (patch's start-phase "service down" re-asserts a state already in place.)
+  Resolution now = dispatch(world, call, /*apply=*/false);
+  std::string problem = dependency_problem(world, res); // checked first: it explains the rest
+  if (problem.empty())
+    if (const TraceRow* failed = first_failed_check(now)) problem = failed->detail;
+  if (!problem.empty()) {
+    const std::string why = "aborted at completion" +
+                            (tick >= 0 ? " (tick " + std::to_string(tick) + ")" : std::string()) + ": " +
+                            problem;
+    res.trace.push_back({"completion", false, why});
+    if (now.result.kind() == ValueKind::Result) {
+      Result r = now.result.as_result();
+      r.success = false;
+      r.detected = res.result.kind() == ValueKind::Result && res.result.as_result().detected;
+      r.reason = why;
+      res.result = Value::make_result(std::move(r));
+    } else {
+      res.result = now.result;
+    }
+    return false;
+  }
+  res.result = now.result;
+  return true;
+}
+
+void apply_action(World& world, Role role, const ActionCall& call) {
+  (void)role;
+  dispatch(world, call, /*apply=*/true);
+  world.refresh_vantage(); // kill_session / isolate / restore may have cut the vantage (SPEC_SIM.md §2b)
+}
+
+void complete_action(World& world, Role role, const ActionCall& call, Resolution& res, int tick) {
+  if (recheck_action(world, role, call, res, tick)) apply_action(world, role, call);
+}
+
+Resolution resolve(World& world, Role role, const ActionCall& call, Rng& rng) {
+  Resolution res = start_action(world, role, call, rng);
+  complete_action(world, role, call, res, -1);
   return res;
 }
 

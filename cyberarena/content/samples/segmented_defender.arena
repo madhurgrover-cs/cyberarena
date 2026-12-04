@@ -1,0 +1,10 @@
+# Sample (e), defender: the same perimeter watch, plus segmentation - web may
+# not talk to db's MySQL port. The pivot still works; the move to db doesn't.
+setup:
+  enable_logging(web, "http")
+  deny(web, db, 3306)
+end
+
+on alert(e):
+  log(e.kind)
+end

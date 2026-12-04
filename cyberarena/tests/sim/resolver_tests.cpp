@@ -20,9 +20,11 @@ bool trace_has(const Resolution& r, const std::string& check, bool passed) {
 
 } // namespace
 
-TEST_CASE("scan returns every host reachable from the given segment, sorted by handle id",
+TEST_CASE("scan returns the hosts in reach of the given segment that the vantage can see, sorted by handle id",
           "[sim][resolver]") {
   World w = build_front_door();
+  w.vantage = Vantage{"web", 0, ""}; // Phase 4b: from inside, every connected host is visible
+  w.sessions.push_back(Session{0, "web", "www-data", "user", "exploit", true});
   Rng rng(1);
   Resolution r = resolve(w, Role::Attacker, ActionCall{"scan", {Value::symbol("dmz")}}, rng);
   REQUIRE(r.result.kind() == ValueKind::List);
@@ -205,4 +207,100 @@ TEST_CASE("defender actions: patch, remove, isolate, backup/restore, kill_sessio
     REQUIRE(killed.result.as_result().success);
     REQUIRE(w.sessions_on("web").empty());
   }
+}
+
+// ---------------------------------------------------------------------------
+// Phase 4a STEP 3b: two-phase actions and firewall fixes
+// ---------------------------------------------------------------------------
+
+TEST_CASE("two-phase: START applies no effects; COMPLETION applies them", "[sim][resolver][twophase]") {
+  World w = build_front_door();
+  Rng rng(1);
+  const ActionCall call{"exploit", {host_handle(w, "web"), Value::str("http"), Value::symbol("sqli")}};
+  Resolution r = start_action(w, Role::Attacker, call, rng);
+  REQUIRE(r.result.as_result().success); // provisional
+  REQUIRE(w.sessions_on("web").empty());
+  complete_action(w, Role::Attacker, call, r, 2);
+  REQUIRE(r.result.as_result().success);
+  REQUIRE(w.sessions_on("web").size() == 1);
+  REQUIRE_FALSE(trace_has(r, "completion", false));
+}
+
+TEST_CASE("two-phase: an isolate landing mid-flight aborts the action with no effects",
+          "[sim][resolver][twophase]") {
+  World w = build_front_door();
+  Rng rng(1);
+  const ActionCall call{"exploit", {host_handle(w, "web"), Value::str("http"), Value::symbol("sqli")}};
+  Resolution r = start_action(w, Role::Attacker, call, rng);
+  resolve(w, Role::Defender, ActionCall{"isolate", {host_handle(w, "web")}}, rng);
+  complete_action(w, Role::Attacker, call, r, 7);
+
+  REQUIRE_FALSE(r.result.as_result().success);
+  REQUIRE(r.result.as_result().reason.find("aborted at completion (tick 7)") != std::string::npos);
+  REQUIRE(trace_has(r, "completion", false));
+  REQUIRE(w.sessions_on("web").empty());
+  REQUIRE(w.find_host("web")->compromised_state == CompromiseState::Clean);
+}
+
+TEST_CASE("patch is a start-phase exception: the service is down for the whole patch window",
+          "[sim][resolver][twophase]") {
+  World w = build_front_door();
+  Rng rng(1);
+  const ActionCall patch{"patch", {host_handle(w, "web"), Value::str("http")}};
+  Resolution p = start_action(w, Role::Defender, patch, rng);
+  REQUIRE_FALSE(w.find_service(*w.find_host("web"), "http")->up);
+
+  Resolution e = resolve(w, Role::Attacker,
+                         ActionCall{"exploit", {host_handle(w, "web"), Value::str("http"), Value::symbol("sqli")}},
+                         rng);
+  REQUIRE_FALSE(e.result.as_result().success);
+  REQUIRE(trace_has(e, "vulnerable", false)); // down, not merely mismatched
+
+  complete_action(w, Role::Defender, patch, p, 3);
+  const Service* svc = w.find_service(*w.find_host("web"), "http");
+  REQUIRE(svc->up);
+  REQUIRE_FALSE(svc->vuln.has_value());
+}
+
+TEST_CASE("block() goes to the FRONT of the rule list, overriding an earlier allow", "[sim][resolver]") {
+  World w = build_front_door(); // has allow internet -> web:80
+  Rng rng(1);
+  const ActionCall exploit{"exploit", {host_handle(w, "web"), Value::str("http"), Value::symbol("sqli")}};
+  World before = w;
+  REQUIRE(resolve(before, Role::Attacker, exploit, rng).result.as_result().success);
+
+  resolve(w, Role::Defender, ActionCall{"block", {Value::symbol("internet")}}, rng);
+  REQUIRE_FALSE(w.firewall_rules.front().allow);
+  Resolution r = resolve(w, Role::Attacker, exploit, rng);
+  REQUIRE_FALSE(r.result.as_result().success);
+  REQUIRE(trace_has(r, "firewall", false));
+}
+
+TEST_CASE("exfil checks the outbound path: deny(db, internet, any) or block(internet) stops it",
+          "[sim][resolver]") {
+  auto with_db_session = [] {
+    World w = build_front_door();
+    w.sessions.push_back(Session{0, "db", "app_db_user", "user", "login", true});
+    return w;
+  };
+  Rng rng(1);
+  auto exfil = [&](World& w) {
+    return resolve(w, Role::Attacker, ActionCall{"exfil", {host_handle(w, "db"), Value::str("customers.db")}}, rng);
+  };
+
+  World open = with_db_session();
+  Resolution ok = exfil(open);
+  REQUIRE(ok.result.as_result().success);
+  REQUIRE(trace_has(ok, "egress", true)); // default-allow egress
+
+  World denied = with_db_session();
+  resolve(denied, Role::Defender,
+          ActionCall{"deny", {Value::symbol("db"), Value::symbol("internet"), Value::symbol("any")}}, rng);
+  Resolution r = exfil(denied);
+  REQUIRE_FALSE(r.result.as_result().success);
+  REQUIRE(trace_has(r, "egress", false));
+
+  World blocked = with_db_session();
+  resolve(blocked, Role::Defender, ActionCall{"block", {Value::symbol("internet")}}, rng);
+  REQUIRE(trace_has(exfil(blocked), "egress", false));
 }

@@ -1,0 +1,10 @@
+# Sample (d), defender: watches the perimeter only. The network inside is
+# flat (internal traffic is allowed by default), so once the attacker stands
+# on web, db is wide open.
+setup:
+  enable_logging(web, "http")
+end
+
+on alert(e):
+  log(e.kind)
+end

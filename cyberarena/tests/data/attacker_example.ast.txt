@@ -39,12 +39,22 @@ Program
                           Ident loot
                         args:
                           Ident h
+                    ExprStmt
+                      Call
+                        callee:
+                          Ident pivot
+                        args:
+                          Ident h
                     Assign db
                       Call
                         callee:
                           Ident find
                         args:
-                          Ident hosts
+                          Call
+                            callee:
+                              Ident scan
+                            args:
+                              Ident dmz
                           StrLit "db"
                     If
                       if:

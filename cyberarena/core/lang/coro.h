@@ -19,15 +19,14 @@
 //
 // HOW SUSPENSION PROPAGATES WITH NO EXTRA PLUMBING
 // --------------------------------------------------
-// `co_await someTask` (see Task's own await_suspend below) does not grow the
-// C++ call stack the way a normal function call would: when a coroutine A
-// does `co_await B()`, control passes to B via "symmetric transfer" (A's
-// await_suspend returns B's handle; the compiler-generated code treats that
-// as a tail call straight into B, not a nested call). When B finishes, the
-// same trick (final_suspend, below) tail-transfers back into A. So a chain
-// of nested `co_await`s - eval_expr calling eval_expr calling eval_expr,
-// ten levels deep - costs no C++ stack frames beyond the coroutine frames
-// themselves (which live on the heap).
+// `co_await someTask` (see Task's own await_suspend below) runs B nested
+// inside A's await_suspend; if B finishes without genuinely suspending, A just
+// continues on that same frame, so sequential awaits never accumulate C++
+// stack - only the current nesting depth (eval_expr calling eval_expr, ten
+// levels deep) is ever on the stack at once. (Phase 4a fix: this used to rely
+// on symmetric transfer being a tail call, which GCC/MinGW at -O0 does not
+// guarantee - see Task::await_suspend.) When B completes AFTER a genuine
+// suspension, final_suspend transfers back into A.
 //
 // The payoff: if something deep in that chain hits a LEAF awaiter that
 // genuinely suspends (interpreter.cpp's PerformAwaiter or BudgetAwaiter -
@@ -77,6 +76,9 @@ class Task {
   struct promise_type {
     std::optional<T> result;
     std::coroutine_handle<> continuation; // who to resume when this finishes
+    // True only while the awaiter's await_suspend is still on the C++ stack
+    // waiting for this callee - see Task::await_suspend.
+    bool running_inline = false;
 
     Task get_return_object() {
       return Task{std::coroutine_handle<promise_type>::from_promise(*this)};
@@ -94,8 +96,12 @@ class Task {
     struct FinalAwaiter {
       bool await_ready() noexcept { return false; }
       std::coroutine_handle<> await_suspend(std::coroutine_handle<promise_type> h) noexcept {
-        std::coroutine_handle<> next = h.promise().continuation;
-        return next ? next : std::noop_coroutine();
+        promise_type& p = h.promise();
+        if (p.running_inline) { // finished synchronously: the awaiter continues on its own frame
+          p.running_inline = false;
+          return std::noop_coroutine();
+        }
+        return p.continuation ? p.continuation : std::noop_coroutine();
       }
       void await_resume() noexcept {}
     };
@@ -125,9 +131,24 @@ class Task {
   // Makes Task<T> itself awaitable, so one coroutine function can
   // `co_await another_one(...)` exactly like calling it.
   bool await_ready() const noexcept { return false; }
-  std::coroutine_handle<> await_suspend(std::coroutine_handle<> awaiting) noexcept {
-    handle_.promise().continuation = awaiting;
-    return handle_; // symmetric transfer: run the callee now
+  //
+  // Runs the callee right here and, if it finishes without genuinely
+  // suspending, returns false so the awaiting coroutine simply continues on
+  // this same C++ frame. Relying on symmetric transfer alone (returning the
+  // callee's handle) is NOT enough: it is only stack-free when the compiler
+  // emits a tail call, which GCC on Windows x64 does not do at -O0, so every
+  // synchronously-completing child nested one more resume() on the C++ stack
+  // and a `while true:` loop overflowed the stack within one 5000-step slice.
+  // If the callee does genuinely suspend (a leaf awaiter), we return true and
+  // its later completion transfers back to `awaiting` via FinalAwaiter.
+  bool await_suspend(std::coroutine_handle<> awaiting) noexcept {
+    promise_type& p = handle_.promise();
+    p.continuation = awaiting;
+    p.running_inline = true;
+    handle_.resume();
+    if (!p.running_inline) return false; // completed inline (FinalAwaiter cleared the flag)
+    p.running_inline = false;            // genuinely suspended
+    return true;
   }
   T await_resume() { return std::move(*handle_.promise().result); }
 

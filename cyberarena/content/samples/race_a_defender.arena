@@ -1,0 +1,15 @@
+# Race (a), defender: no alarms to rely on, so hunt. Every other tick, list
+# the sessions on db and kill each one.
+setup:
+  allow(internet, db, 3306)   # the scenario's premise: db was left exposed
+end
+
+main:
+  while true:
+    r = inspect(db)
+    for s in r.sessions:
+      kill_session(s)
+    end
+    wait(1)
+  end
+end

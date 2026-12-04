@@ -206,3 +206,9 @@ TEST_CASE("the defender example is NOT clean when checked as attacker",
   auto d = check_source(read_data("defender_example.arena"), Role::Attacker);
   REQUIRE_FALSE(d.empty());
 }
+
+TEST_CASE("pivot is an attacker action taking one host", "[checker]") {
+  REQUIRE(check_source("main:\n  pivot(web)\nend\n", Role::Attacker).empty());
+  REQUIRE_FALSE(check_source("main:\n  pivot(web)\nend\n", Role::Defender).empty());
+  REQUIRE_FALSE(check_source("main:\n  pivot(web, db)\nend\n", Role::Attacker).empty());
+}

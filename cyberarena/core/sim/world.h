@@ -26,7 +26,8 @@ struct Link {
   std::string b;
 };
 
-// Ordered; first full match (src, dst, port) wins; no match => default deny.
+// Ordered; first full match (src, dst, port) wins; no match => the boundary's
+// default (SPEC_SIM.md §4: from the internet deny, internal allow).
 // `port == std::nullopt` means "any port". `src`/`dst` are matched against a
 // segment id, a host id, or the literal "any" - see World::firewall_allows.
 struct FirewallRule {
@@ -42,6 +43,7 @@ struct Service {
   std::string version;
   std::optional<std::string> vuln; // a vuln id (e.g. "sqli"), or none
   bool exposed = true;
+  bool up = true; // false while patch() is in flight (SPEC_SIM.md §4 start-phase exceptions)
 };
 
 struct File {
@@ -81,6 +83,16 @@ struct LogSink {
 
 enum class CompromiseState { Clean, Compromised };
 
+// Phase 4b: the attacker's single vantage - the host it acts from (SPEC_SIM.md
+// §2b). Remote actions are evaluated from here; it rides on one specific
+// session and is lost (reset to the internet) when that session dies or the
+// host is cut off from the internet.
+struct Vantage {
+  std::string host = "internet"; // "internet" or a host id
+  long long session = -1;        // the session on `host` it rides on; -1 on the internet
+  std::string lost;              // host of a vantage lost since the attacker last reported it
+};
+
 struct Host {
   std::string id;
   std::string name;
@@ -106,6 +118,7 @@ class World {
   std::vector<Session> sessions;
   std::vector<LogSink> log_sinks;
   std::unordered_map<std::string, std::vector<File>> backups; // host id -> snapshot
+  Vantage vantage;
 
   Host* find_host(const std::string& id);
   const Host* find_host(const std::string& id) const;
@@ -132,9 +145,25 @@ class World {
   // internet" convention).
   bool reachable_from_internet(const std::string& host_id) const;
 
-  // Ordered first-match-wins evaluation; no match => deny. Returns the
-  // matched rule (or nullptr on default-deny) so callers can build a trace
-  // detail from it.
+  // The shortest link path between two segment ids, both ends included (a
+  // one-element path when they're equal); empty if not connected. BFS over
+  // `links` in stored order, so ties always break the same way.
+  std::vector<std::string> segment_path(const std::string& from_segment, const std::string& to_segment) const;
+
+  // A host id's segment, or the id itself for a segment name like "internet".
+  std::string segment_of(const std::string& endpoint) const;
+
+  // Why a vantage on (host, session) is not usable, or "" if it is: it needs
+  // that session alive on that host and a link path from it to the internet.
+  std::string vantage_problem(const std::string& host, long long session) const;
+
+  // Resets an unusable vantage to the internet, noting the lost host.
+  void refresh_vantage();
+
+  // Ordered first-match-wins evaluation. A rule's src matches `src` (a host
+  // id or "internet") or the segment of host `src`; its dst matches the
+  // target host or its segment. Returns the matched rule, or nullptr when no
+  // rule matches (the caller applies the default - see SPEC_SIM.md §4).
   const FirewallRule* match_firewall_rule(const std::string& src, const std::string& dst_host_id,
                                           int port) const;
 

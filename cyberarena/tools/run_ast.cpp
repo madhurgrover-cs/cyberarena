@@ -96,9 +96,9 @@ void print_diags(const std::vector<arena::Diagnostic>& diags) {
 // Property A, on screen: prints each action alongside its ordered trace rows
 // and any observable events, e.g.
 //   3. exploit(host#0, "http", sqli)
-//        reachable: YES  (web is reachable)
+//        reachable: YES  (web reachable from internet (path internet -> dmz))
 //        vulnerable: YES  (vulnerable to 'sqli')
-//        firewall: YES  (allowed by rule (internet -> web:80))
+//        firewall: YES  (from internet: allowed by rule (internet -> web:80) at internet -> dmz)
 //        detected: NO  (no log sink enabled for web/http -- undetected)
 //      -> result{success=true, detected=false, reason="exploited http on web"}
 void print_sim_narrative(const std::vector<arena::ActionCall>& actions,

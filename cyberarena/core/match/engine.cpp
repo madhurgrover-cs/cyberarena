@@ -98,9 +98,9 @@ Value build_alert_value(const World& w, const Event& ev) {
 
 // Fiber-driven runs (setup/main/handlers - everything Match drives) never go
 // through ActionHost at all: Match intercepts each Fiber's pending_call()
-// itself and calls resolve() directly, so it can apply the "effects/events
-// at action START, result delivered at completion" timing rule (see
-// engine.h). This host only exists to satisfy Interpreter's constructor,
+// itself and drives start_action()/complete_action() directly, so it can
+// split each action into START (checks + events) and COMPLETION (re-check +
+// effects + result). This host only exists to satisfy Interpreter's constructor,
 // which requires an ActionHost& for its whole lifetime; perform() is never
 // actually called.
 struct NullActionHost : ActionHost {
@@ -123,14 +123,14 @@ Match::Match(MatchConfig config)
     run_setup_phase(*attacker_interp_, Role::Attacker); // no-op: attacker programs have no setup:
     Interpreter::Fiber f = attacker_interp_->make_main_fiber();
     fibers_.push_back(
-        RunningFiber{FiberId{FiberRole::AttackerMain, 0}, Role::Attacker, std::move(f), {}, Value()});
+        RunningFiber{FiberId{FiberRole::AttackerMain, 0}, Role::Attacker, std::move(f), {}, {}});
   }
   if (config_.defender_program) {
     defender_interp_ = std::make_unique<Interpreter>(*config_.defender_program, null_host());
     run_setup_phase(*defender_interp_, Role::Defender);
     Interpreter::Fiber f = defender_interp_->make_main_fiber();
     fibers_.push_back(
-        RunningFiber{FiberId{FiberRole::DefenderMain, 0}, Role::Defender, std::move(f), {}, Value()});
+        RunningFiber{FiberId{FiberRole::DefenderMain, 0}, Role::Defender, std::move(f), {}, {}});
   }
 }
 
@@ -172,13 +172,83 @@ bool Match::all_quiesced() const {
 
 MatchEvent Match::make_summary_event() const {
   MatchEvent e;
-  e.tick = tick_;
+  e.tick = last_activity_tick_;
   e.kind = "match_ended";
-  e.detail = "match ended at tick " + std::to_string(tick_) + " - attacker objective met: " +
+  e.fiber = FiberId{FiberRole::System, 0};
+  e.detail = "match ended (last activity tick " + std::to_string(last_activity_tick_) + ", stopped at tick " +
+             std::to_string(tick_) + ") - attacker objective met: " +
             (attacker_objective_met_ ? "yes" : "no") + "; first detection: " +
             (first_detection_tick_ == -1 ? std::string("never")
                                         : std::to_string(first_detection_tick_));
   return e;
+}
+
+// Delivers f's already-completed action (see complete_action /
+// recheck_action + apply_action) at tick t: logs it, updates the objective,
+// and hands the final result to the fiber, which runs on immediately.
+// `start_rows` = how many trace rows the START phase produced.
+void Match::deliver_completed(RunningFiber& f, int t, size_t start_rows, std::vector<MatchEvent>& out) {
+  Resolution& res = f.pending;
+  // Objective: a real (non-decoy) file actually exfiltrated - i.e. at completion.
+  if (f.pending_call.name == "exfil" && res.result.kind() == ValueKind::Result && res.result.as_result().success)
+    for (const auto& ev : res.events)
+      if (ev.kind == "large_transfer") attacker_objective_met_ = true;
+
+  Resolution completion_rows;
+  completion_rows.trace.assign(res.trace.begin() + static_cast<std::ptrdiff_t>(start_rows), res.trace.end());
+  out.push_back(MatchEvent{t, "action_completed", f.id, f.pending_call, std::move(completion_rows), res.result,
+                           Event{}, ""});
+  f.has_pending_completion = false;
+  f.runner.deliver(std::move(res.result));
+}
+
+// Starts every action f is suspended on. START applies no effects (see
+// complete_action); the events it emits are what the defender may observe,
+// so a slow action is detectable while still in flight. A zero-cost action
+// (log, find, open, wait(0)) completes within this same tick and the fiber
+// carries on; the loop still ends because every statement counts against the
+// step budget, which parks the fiber (Running) until next tick.
+void Match::start_actions(RunningFiber& f, int t, std::vector<MatchEvent>& out, std::vector<Event>& events) {
+  while (f.runner.status() == FiberStatus::AwaitingAction) {
+    ActionCall call = f.runner.pending_call();
+    Resolution res = start_action(world_, f.role, call, rng_);
+    events.insert(events.end(), res.events.begin(), res.events.end());
+    out.push_back(MatchEvent{t, "action_started", f.id, call, res, Value(), Event{}, ""});
+
+    f.pending_call = std::move(call);
+    f.pending = std::move(res);
+    f.has_pending_completion = true;
+    if (f.pending.tick_cost > 0) {
+      f.completion_tick = t + f.pending.tick_cost;
+      return;
+    }
+    const size_t start_rows = f.pending.trace.size();
+    complete_action(world_, f.role, f.pending_call, f.pending, t); // zero-cost: alone, nothing to be simultaneous with
+    deliver_completed(f, t, start_rows, out);
+  }
+}
+
+// Phase 4b: one row per vantage change, so a narrative can show pivots and
+// losses as their own lines (SPEC_SIM.md §2b).
+void Match::log_vantage_change(const Vantage& before, int t, std::vector<MatchEvent>& out) const {
+  const std::string& now = world_.vantage.host;
+  const std::string detail =
+      now != "internet" ? "attacker now acts from " + now
+                        : "vantage on " + before.host + " lost (" + world_.vantage_problem(before.host, before.session) +
+                              ") - attacker acts from internet";
+  out.push_back(
+      MatchEvent{t, "vantage_changed", FiberId{FiberRole::AttackerMain, 0}, {}, Resolution{}, Value(), Event{}, detail});
+}
+
+void Match::retire_if_finished(RunningFiber& f, int t, std::vector<MatchEvent>& out) {
+  if (f.retired || f.runner.status() != FiberStatus::Finished) return;
+  f.retired = true;
+  std::string detail = f.id.role == FiberRole::AttackerMain   ? "attacker main: finished"
+                      : f.id.role == FiberRole::DefenderMain ? "defender main: finished"
+                                                              : "handler: finished";
+  if (!f.runner.diagnostics().empty())
+    detail += " (runtime error: " + f.runner.diagnostics().front().message + ")";
+  out.push_back(MatchEvent{t, "fiber_finished", f.id, {}, Resolution{}, Value(), Event{}, detail});
 }
 
 std::vector<MatchEvent> Match::tick() {
@@ -194,79 +264,60 @@ std::vector<MatchEvent> Match::tick() {
   std::vector<MatchEvent> out;
 
   // -------------------------------------------------------------------
-  // Step 1: RESUME due fibers, in fixed (insertion) order - never hash-map
-  // order. A fiber whose in-flight action completes at THIS tick is
-  // resumed with that action's already-computed result (see step 2's
-  // comment on the effects-timing rule); a fiber with no in-flight action
-  // that exists and isn't retired also gets to advance.
+  // Step 1: COMPLETE due actions, then RESUME fibers, in fixed (insertion)
+  // order - never hash-map order. Every action completing at THIS tick
+  // completes simultaneously (SPEC_SIM.md §2a), in two passes:
+  //   (1) re-check each one against the same world - nothing is applied yet;
+  //   (2) apply the effects of every action that passed, in fiber order.
+  // shortcut: pass 2 re-runs each action's checks before applying, so it
+  // relies on the order: the single attacker fiber applies first (world still
+  // the pass-1 snapshot), and defender effects are idempotent among
+  // themselves. Upgrade to unconditional effect application if the attacker
+  // ever gets several concurrent fibers (Phase 4b).
+  // Then each fiber, in order, either gets its result or advances one slice.
   // -------------------------------------------------------------------
+  std::vector<size_t> due;
+  for (size_t i = 0; i < fibers_.size(); ++i)
+    if (!fibers_[i].retired && fibers_[i].has_pending_completion && fibers_[i].completion_tick == t) due.push_back(i);
+  std::vector<size_t> start_rows(fibers_.size(), 0);
+  std::vector<bool> passed(fibers_.size(), false);
+  for (size_t i : due) {
+    start_rows[i] = fibers_[i].pending.trace.size();
+    passed[i] = recheck_action(world_, fibers_[i].role, fibers_[i].pending_call, fibers_[i].pending, t);
+  }
+  for (size_t i : due) {
+    if (!passed[i]) continue;
+    const Vantage before = world_.vantage;
+    apply_action(world_, fibers_[i].role, fibers_[i].pending_call);
+    if (world_.vantage.host != before.host) log_vantage_change(before, t, out); // a pivot landed / vantage lost
+  }
+
   std::vector<size_t> just_suspended;
   for (size_t i = 0; i < fibers_.size(); ++i) {
     RunningFiber& f = fibers_[i];
     if (f.retired) continue;
 
     if (f.has_pending_completion) {
-      if (f.completion_tick != t) continue; // not due yet - still in flight
-      Value delivered = f.pending_result;
-      f.runner.deliver(std::move(f.pending_result));
-      f.has_pending_completion = false;
-      out.push_back(MatchEvent{t, "action_completed", f.id, f.pending_call, Resolution{}, delivered,
-                               Event{}, ""});
+      if (f.completion_tick != t) continue; // still in flight
+      deliver_completed(f, t, start_rows[i], out);
     } else {
       f.runner.advance();
     }
 
-    if (f.runner.status() == FiberStatus::Finished) {
-      f.retired = true;
-      std::string detail = f.id.role == FiberRole::AttackerMain   ? "attacker main: finished"
-                          : f.id.role == FiberRole::DefenderMain ? "defender main: finished"
-                                                                  : "handler: finished";
-      if (!f.runner.diagnostics().empty())
-        detail += " (runtime error: " + f.runner.diagnostics().front().message + ")";
-      out.push_back(MatchEvent{t, "fiber_finished", f.id, {}, Resolution{}, Value(), Event{}, detail});
-    } else if (f.runner.status() == FiberStatus::AwaitingAction) {
-      just_suspended.push_back(i);
-    }
-    // else Running (budget-exhausted mid-slice): nothing more this tick,
-    // it's due again next tick automatically (has_pending_completion stays
-    // false).
+    retire_if_finished(f, t, out);
+    if (f.runner.status() == FiberStatus::AwaitingAction) just_suspended.push_back(i);
+    // else Running (budget-exhausted mid-slice): due again next tick.
   }
 
   // -------------------------------------------------------------------
-  // Step 2: START actions, same fixed order as step 1 collected them in.
-  // resolve() is called NOW - effects (World mutation) and events (property
-  // B) happen at START, not at completion; only the fiber's own Value
-  // result is deferred to tick + tick_cost. This is what makes a slow
-  // action's noise detectable WHILE it's in flight, not only once it's
-  // done - the deliberate "race" the phase is built around (see
-  // reviews/phase4a-review.md).
-  //
-  // A zero- or one-tick-cost action both resume at tick+1, never at tick+0:
-  // step 1 (resume) always precedes step 2 (start) in this fixed order, so
-  // an action starting in step 2 of tick T can never be resumed within that
-  // same tick's step 1, which has already passed. completion_tick therefore
-  // uses max(tick_cost, 1) - a documented simplification, not a special
-  // case in resolve()/SPEC_SIM.md.
+  // Step 2: START actions, same fixed order. An action started at tick T
+  // with cost c > 0 completes in step 1 of tick T + c (never sooner: step 1
+  // of tick T has already passed); cost 0 completes right here.
   // -------------------------------------------------------------------
   std::vector<Event> events_this_tick;
   for (size_t i : just_suspended) {
-    RunningFiber& f = fibers_[i];
-    ActionCall call = f.runner.pending_call();
-    Resolution res = resolve(world_, f.role, call, rng_);
-    const int cost = std::max(res.tick_cost, 1);
-
-    f.pending_call = call;
-    f.pending_result = res.result;
-    f.has_pending_completion = true;
-    f.completion_tick = t + cost;
-
-    if (call.name == "exfil" && res.result.as_result().success) {
-      for (const auto& ev : res.events)
-        if (ev.kind == "large_transfer") attacker_objective_met_ = true;
-    }
-    for (const auto& ev : res.events) events_this_tick.push_back(ev);
-
-    out.push_back(MatchEvent{t, "action_started", f.id, call, res, Value(), Event{}, ""});
+    start_actions(fibers_[i], t, out, events_this_tick);
+    retire_if_finished(fibers_[i], t, out);
   }
 
   // -------------------------------------------------------------------
@@ -298,12 +349,13 @@ std::vector<MatchEvent> Match::tick() {
       Value alert = build_alert_value(world_, ev);
       Interpreter::Fiber handler = defender_interp_->make_event_fiber("alert", alert);
       const FiberId id{FiberRole::DefenderHandler, next_handler_seq_++};
-      fibers_.push_back(RunningFiber{id, Role::Defender, std::move(handler), {}, Value()});
+      fibers_.push_back(RunningFiber{id, Role::Defender, std::move(handler), {}, {}});
       out.push_back(
           MatchEvent{t, "handler_spawned", id, {}, Resolution{}, Value(), ev, "handling " + ev.kind});
     }
   }
 
+  if (!out.empty()) last_activity_tick_ = t;
   log_.insert(log_.end(), out.begin(), out.end());
   ++tick_;
   return out;

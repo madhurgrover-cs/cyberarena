@@ -40,7 +40,10 @@ struct Resolution {
   Value result;                  // what player code receives
   std::vector<TraceRow> trace;   // property A - ordered checks
   std::vector<Event> events;     // property B - what defenders may see (0 or 1 in Phase 3)
-  int tick_cost = 0;             // recorded, NOT consumed until Phase 4
+  int tick_cost = 0;             // consumed by core/match's scheduler (min 1 tick there)
+  // Phase 4b (SPEC_SIM.md §2b): what the action depends on, re-checked at completion.
+  std::string vantage;           // remote attacker actions: the host it acted from ("" = not remote)
+  long long session = -1;        // the session it rides on: the vantage's, or the target's (loot/exfil/pivot)
 };
 
 } // namespace arena

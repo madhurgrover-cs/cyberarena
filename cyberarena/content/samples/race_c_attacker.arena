@@ -1,0 +1,5 @@
+# Race (c), attacker: probe web first, then exploit it (a 2-tick action).
+main:
+  p = probe(web, "http")
+  r = exploit(web, "http", sqli)
+end

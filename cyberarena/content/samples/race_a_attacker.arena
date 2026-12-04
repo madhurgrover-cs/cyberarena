@@ -1,0 +1,9 @@
+# Race (a), attacker: take the chain to db, then steal customers.db SLOWLY.
+# A slow exfil makes no noise (stays under every log threshold), but it takes
+# 5 ticks and needs a live session on db the whole time.
+main:
+  r = exploit(web, "http", sqli)
+  c = loot(web)
+  l = login(db, "mysql", c)
+  x = exfil(db, "customers.db", slow)
+end

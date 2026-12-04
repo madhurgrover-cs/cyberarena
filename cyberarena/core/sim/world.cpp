@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <deque>
+#include <unordered_map>
 #include <unordered_set>
 
 namespace arena {
@@ -88,18 +89,56 @@ bool World::reachable_from_internet(const std::string& host_id) const {
   return graph_reachable("internet", h->segment);
 }
 
+std::vector<std::string> World::segment_path(const std::string& from_segment,
+                                            const std::string& to_segment) const {
+  std::unordered_map<std::string, std::string> parent{{from_segment, ""}};
+  std::deque<std::string> queue{from_segment};
+  while (!queue.empty() && !parent.count(to_segment)) {
+    const std::string cur = queue.front();
+    queue.pop_front();
+    for (const auto& link : links) { // stored order: deterministic tie-breaks
+      const std::string next = link.a == cur ? link.b : link.b == cur ? link.a : std::string();
+      if (!next.empty() && parent.emplace(next, cur).second) queue.push_back(next);
+    }
+  }
+  if (!parent.count(to_segment)) return {};
+  std::vector<std::string> path;
+  for (std::string s = to_segment; !s.empty(); s = parent[s]) path.push_back(s);
+  std::reverse(path.begin(), path.end());
+  return path;
+}
+
+std::string World::segment_of(const std::string& endpoint) const {
+  const Host* h = find_host(endpoint);
+  return h ? h->segment : endpoint;
+}
+
+std::string World::vantage_problem(const std::string& host, long long session) const {
+  if (host == "internet") return "";
+  const Session* s = session_by_handle(session);
+  if (!s || !s->alive || s->host != host) return "no session on " + host;
+  if (!reachable_from_internet(host)) return host + " is cut off from the internet";
+  return "";
+}
+
+void World::refresh_vantage() {
+  if (vantage_problem(vantage.host, vantage.session).empty()) return;
+  vantage = Vantage{"internet", -1, vantage.host};
+}
+
 const FirewallRule* World::match_firewall_rule(const std::string& src,
                                                 const std::string& dst_host_id, int port) const {
   const Host* dst_host = find_host(dst_host_id);
   const std::string dst_segment = dst_host ? dst_host->segment : std::string();
+  const Host* src_host = find_host(src);
   for (const auto& rule : firewall_rules) {
-    const bool src_ok = rule.src == "any" || rule.src == src;
+    const bool src_ok = rule.src == "any" || rule.src == src || (src_host && rule.src == src_host->segment);
     const bool dst_ok = rule.dst == "any" || rule.dst == dst_host_id ||
                         (!dst_segment.empty() && rule.dst == dst_segment);
     const bool port_ok = !rule.port.has_value() || *rule.port == port;
     if (src_ok && dst_ok && port_ok) return &rule;
   }
-  return nullptr; // default deny
+  return nullptr; // no rule: the caller applies the boundary default
 }
 
 std::optional<int> World::log_threshold(const std::string& host_id, const std::string& service) const {

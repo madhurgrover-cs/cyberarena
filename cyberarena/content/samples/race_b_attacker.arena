@@ -1,0 +1,7 @@
+# Race (b), attacker: same chain, but exfil FAST - one tick, very noisy.
+main:
+  r = exploit(web, "http", sqli)
+  c = loot(web)
+  l = login(db, "mysql", c)
+  x = exfil(db, "customers.db")
+end

@@ -47,7 +47,7 @@ std::string arity_desc(const Arity& a) {
 const ActionTable& attacker_actions() {
   static const ActionTable t = {
     {"scan", {1, 1}}, {"probe", {2, 2}}, {"exploit", {3, 3}}, {"loot", {1, 1}},
-    {"find", {2, 2}}, {"login", {3, 3}}, {"exfil", {2, 3}},
+    {"find", {2, 2}}, {"login", {3, 3}}, {"exfil", {2, 3}}, {"pivot", {1, 1}},
   };
   return t;
 }

@@ -1,5 +1,6 @@
 # build output
 build/
+build-*/
 out/
 *.o
 *.obj
@@ -21,9 +22,7 @@ CMakeUserPresets.json
 
 # editor / OS
 .vs/
-.vscode/*
-!.vscode/CLAUDE.md
-!.vscode/ROADMAP.md
+.vscode/
 .idea/
 *.swp
 .DS_Store

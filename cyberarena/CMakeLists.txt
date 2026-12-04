@@ -82,12 +82,14 @@ add_executable(arena_tests
   tests/sim/resolver_tests.cpp
   tests/sim/detection_tests.cpp
   tests/sim/e2e_tests.cpp
+  tests/sim/pivot_tests.cpp
   tests/lang/fiber_tests.cpp
   tests/match/engine_tests.cpp
 )
 target_link_libraries(arena_tests PRIVATE cyberarena_core Catch2::Catch2WithMain)
 target_compile_definitions(arena_tests PRIVATE
-  ARENA_TEST_DATA_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/data")
+  ARENA_TEST_DATA_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/data"
+  ARENA_SAMPLES_DIR="${CMAKE_CURRENT_SOURCE_DIR}/content/samples")
 
 enable_testing()
 list(APPEND CMAKE_MODULE_PATH ${catch2_SOURCE_DIR}/extras)

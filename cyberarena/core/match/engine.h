@@ -50,7 +50,7 @@ struct MatchConfig {
 
 // A running program's independent thread of control within a match. Exactly
 // three kinds exist: the two `main:` loops, and one per fired `on` handler.
-enum class FiberRole { AttackerMain, DefenderMain, DefenderHandler };
+enum class FiberRole { AttackerMain, DefenderMain, DefenderHandler, System }; // System: match_ended row
 
 // Identifies one fiber for logging/ordering. `seq` is 0 for both "main"
 // fibers and an increasing spawn index for handlers (spawn order is itself
@@ -66,13 +66,13 @@ struct MatchEvent {
   int tick = 0; // -1 for a setup-phase row (untimed, runs before tick 0)
   std::string kind;
   // "setup_action" | "action_started" | "action_completed" |
-  // "event_dropped" | "handler_spawned" | "fiber_finished" | "match_ended"
+  // "event_dropped" | "handler_spawned" | "fiber_finished" | "vantage_changed" | "match_ended"
   FiberId fiber;
 
   ActionCall call;         // setup_action, action_started, action_completed
-  Resolution resolution;   // setup_action, action_started - full trace/events/result-at-start,
-                           // computed once, at the moment the action STARTED (see engine.cpp's
-                           // "effects at start, result at completion" rule)
+  Resolution resolution;   // setup_action, action_started: the START phase (trace, events,
+                           // provisional result); action_completed: only the trace rows added at
+                           // completion (an "aborted at completion" row, if any) - see engine.cpp
   Value delivered_result;  // action_completed - the Value handed back to the program
   Event related_event;     // event_dropped (the evicted event) / handler_spawned (the triggering event)
   std::string detail;      // free-form note (queue/analyst state, retirement reason, summary, ...)
@@ -116,13 +116,17 @@ class Match {
     Role role;
     Interpreter::Fiber runner;
     ActionCall pending_call;      // the action currently in flight, if any
-    Value pending_result;
+    Resolution pending;           // its START-phase resolution, completed at completion_tick
     bool has_pending_completion = false;
     int completion_tick = -1;
     bool retired = false;
   };
 
   bool all_quiesced() const;
+  void start_actions(RunningFiber& f, int t, std::vector<MatchEvent>& out, std::vector<Event>& events);
+  void deliver_completed(RunningFiber& f, int t, size_t start_rows, std::vector<MatchEvent>& out);
+  void retire_if_finished(RunningFiber& f, int t, std::vector<MatchEvent>& out);
+  void log_vantage_change(const Vantage& before, int t, std::vector<MatchEvent>& out) const;
   int free_analyst_slots() const;
   void run_setup_phase(Interpreter& interp, Role role);
   MatchEvent make_summary_event() const;
@@ -140,6 +144,7 @@ class Match {
   std::vector<MatchEvent> log_;
   bool attacker_objective_met_ = false;
   int first_detection_tick_ = -1;
+  int last_activity_tick_ = 0; // last tick that produced a log row - where match_ended goes
 };
 
 // Runs a full match headlessly and deterministically to completion. Thin

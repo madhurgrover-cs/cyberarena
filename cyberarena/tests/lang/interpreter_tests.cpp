@@ -240,6 +240,38 @@ TEST_CASE("an infinite 'while true' hits the step budget and is reported, never 
           std::string::npos);
 }
 
+// Regression (found in Phase 4a): at the DEFAULT per-slice budget, a slice
+// runs thousands of statements that complete without suspending; each used to
+// nest one more C++ frame (no guaranteed tail call for symmetric transfer on
+// GCC/MinGW -O0), overflowing the stack inside the very first slice.
+TEST_CASE("a full default-size step-budget slice does not grow the C++ stack", "[interp]") {
+  auto c = compile("main:\n  x = 0\n  while true:\n    x = x + 1\n  end\nend\n", Role::Attacker);
+  REQUIRE(c.diags.empty());
+  StubActionHost host;
+  Limits limits; // default step_budget
+  limits.max_slices = 5;
+  Interpreter interp(*c.program, host, limits);
+  auto errs = interp.run_main();
+  REQUIRE(errs.size() == 1);
+  REQUIRE(errs[0].message.find("did not finish within its total step budget") != std::string::npos);
+}
+
+TEST_CASE("a default-size slice calling a non-pausing user func does not grow the C++ stack",
+          "[interp]") {
+  auto c = compile(
+      "func inc(n):\n  return n + 1\nend\n\n"
+      "main:\n  x = 0\n  while true:\n    x = inc(x)\n  end\nend\n",
+      Role::Attacker);
+  REQUIRE(c.diags.empty());
+  StubActionHost host;
+  Limits limits; // default step_budget
+  limits.max_slices = 5;
+  Interpreter interp(*c.program, host, limits);
+  auto errs = interp.run_main();
+  REQUIRE(errs.size() == 1);
+  REQUIRE(errs[0].message.find("did not finish within its total step budget") != std::string::npos);
+}
+
 TEST_CASE("a bounded loop spanning multiple budget slices still completes", "[interp]") {
   auto c = compile(
       "main:\n"
@@ -312,13 +344,16 @@ TEST_CASE("the attacker example runs its intended exfil chain", "[interp]") {
   host.queue("open", Value::make_result(ok));
   host.queue("exploit", Value::make_result(ok));
   host.queue("loot", Value::str("creds123"));
+  host.queue("pivot", Value::make_result(ok));
+  host.queue("scan", Value::make_list({Value::make_handle("host", 1), Value::make_handle("host", 2)}));
   host.queue("find", Value::make_handle("host", 2));
   host.queue("login", Value::make_result(ok));
 
   Interpreter interp(*c.program, host);
   REQUIRE(interp.run_main().empty());
+  // Phase 4b: the example pivots onto the host it exploited and rescans from there.
   REQUIRE(call_names(host) == std::vector<std::string>{
-              "scan", "open", "exploit", "loot", "find", "login", "exfil"});
+              "scan", "open", "exploit", "loot", "pivot", "scan", "find", "login", "exfil"});
 }
 
 TEST_CASE("the defender example investigates and patches on a malicious exploit event",

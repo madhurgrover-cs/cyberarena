@@ -107,6 +107,13 @@ since it isn't modeled as network traffic. See `SPEC_SIM.md §4`.
 
 ## 3. Detection (property B) — real RNG, not a bare threshold
 
+> **Superseded in Phase 4a:** detection is now a deterministic threshold —
+> observed iff a matching log sink is enabled AND `noise >= threshold`. No RNG
+> is consulted; the `Rng` is still threaded through `resolve()` but unused,
+> and the seed no longer changes any outcome. The probability-based test
+> described below was replaced. See `SPEC_SIM.md` §3 and
+> `reviews/phase4a-review.md`. The text below is the Phase 3 record.
+
 `core/sim/rng.h`'s `Rng` is a splitmix64 generator, not `std::mt19937_64` —
 chosen specifically because `<random>`'s distributions are not guaranteed
 bit-identical across standard library implementations, which would quietly
@@ -128,6 +135,14 @@ special case in the code (`Rng::roll` handles 0/100 as ordinary boundary
 values, no branch dedicated to exfil).
 
 ## 4. The resolver (`core/sim/resolver.h` / `.cpp`)
+
+> **Superseded in Phase 4a:** effects are no longer applied immediately.
+> In a timed match each action is two-phase: START runs the checks and emits
+> events with no world effects (only `patch` takes its service down at
+> start); COMPLETION re-checks against the current world and applies the
+> effects, or aborts with an "aborted at completion" trace row. `resolve()`
+> still runs both phases back to back for untimed callers. See `SPEC_SIM.md`
+> §2a and `reviews/phase4a-review.md`.
 
 One `resolve_*` function per action, dispatched by name string in `resolve
 ()`. Every attacker action that touches a host/service follows the same
@@ -267,7 +282,8 @@ inferred from a clean compile.
       noise/tick-cost for every action; return shapes match what the
       example programs assume (verified by actually running them).
 - [x] Ordered, stop-at-first-fail traces (property A); detection as a real,
-      seeded-RNG function of logging + noise (property B); the exfil fast/
+      seeded-RNG function of logging + noise (property B) *(superseded in
+      4a: now a deterministic threshold, see §3)*; the exfil fast/
       slow tradeoff (property C) — all directly tested, not just wired.
 - [x] `SimActionHost` replaces the stub; `core/lang/interpreter.{h,cpp}`
       have zero changes from Phase 2.

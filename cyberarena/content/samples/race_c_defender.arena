@@ -1,0 +1,10 @@
+# Race (c), defender: a sensitive sensor on web; isolate web on any alert.
+# The probe tips the defender off, and the isolate lands while the exploit
+# is still in flight.
+setup:
+  enable_logging(web, "http", 20)
+end
+
+on alert(e):
+  isolate(web)
+end

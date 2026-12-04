@@ -78,8 +78,9 @@ These were debated and settled in earlier phases. Treat them as fixed:
   unused in resolution unless a specific action documents why it needs it.
 - Action arity is a `{min, max}` range (only `exfil` currently uses the max,
   for its optional `rate` arg).
-- Attacks currently originate "from the internet." Source-relative
-  reachability / pivoting is Phase 4b — do not add it earlier.
+- Attacks originate from the attacker's single vantage (default
+  "internet"; `pivot(h)` moves it) — Phase 4b. More than one vantage is out
+  of scope until a later phase asks for it.
 
 If a change seems to require overturning one of these, that's a STOP-and-ask,
 not a judgment call.
@@ -170,8 +171,11 @@ point. Without it, a bad autonomous turn has no undo.
 
 ## Current state (pointer)
 
-See `ROADMAP.md` for the live task list and phase status. Short version as of
-the last audit: Phases 0–3 complete; Phase 4a (tick scheduler) written but
-NEVER RUN and not wired in; a clean configure currently fails on two missing
-files named in `CMakeLists.txt`. Finishing 4a — not restarting it — is the
-current work.
+See `ROADMAP.md` for the live task list and phase status. Short version:
+Phases 0–4b complete. 4a (`reviews/phase4a-review.md`): tick scheduler,
+two-phase actions, `arena_cli`. 4b (`reviews/phase4b-review.md`): the
+attacker's vantage, `pivot(h)`, reachability and firewall checked along the
+path from the vantage (internal traffic default-allow), vantage loss,
+specific-session dependencies; demo scenarios (a)–(e) in `content/samples/`.
+130 tests green in Debug and Release. Next is Phase 5 (LAN), not started;
+open points live in `DECISIONS_PENDING.md`.

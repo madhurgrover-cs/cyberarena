@@ -1,0 +1,9 @@
+# Race (b), defender: watch db's network traffic and isolate db on any alert.
+setup:
+  allow(internet, db, 3306)   # the scenario's premise: db was left exposed
+  enable_logging(db, "network")
+end
+
+on alert(e):
+  isolate(db)
+end

@@ -1,0 +1,9 @@
+# Samples (d) and (e), attacker: get in through web, then move INSIDE.
+# From the internet db is invisible and firewalled off; from web it may not be.
+main:
+  r = exploit(web, "http", sqli)
+  c = loot(web)
+  p = pivot(web)
+  l = login(db, "mysql", c)
+  x = exfil(db, "customers.db")
+end

@@ -45,23 +45,54 @@ TEST_CASE("the attacker example runs end-to-end against the real world", "[sim][
   INFO(first_error);
   REQUIRE(r.ok);
 
+  // Phase 4b: from the internet only web is visible...
   const Resolution* scan = find_resolution(r, "scan");
   REQUIRE(scan != nullptr);
-  REQUIRE(scan->result.as_list().size() == 3);
+  REQUIRE(scan->result.as_list().size() == 1);
 
   const Resolution* exploit = find_resolution(r, "exploit");
   REQUIRE(exploit != nullptr);
   REQUIRE(exploit->result.as_result().success); // web:80 is open by default
 
+  // ...after pivot(web) the inside of the (flat) network shows up.
+  const Resolution* pivot = find_resolution(r, "pivot");
+  REQUIRE(pivot != nullptr);
+  REQUIRE(pivot->result.as_result().success);
+  const Resolution* inside = find_resolution(r, "scan", 1);
+  REQUIRE(inside != nullptr);
+  REQUIRE(inside->result.as_list().size() == 3);
+
+  // db is not exposed to the internet, but internal traffic is allowed by
+  // default, so the reused credential works from web.
   const Resolution* login = find_resolution(r, "login");
   REQUIRE(login != nullptr);
-  REQUIRE_FALSE(login->result.as_result().success); // db is not exposed by default - see SPEC_SIM.md §1
-  bool saw_firewall_fail = false;
+  REQUIRE(login->result.as_result().success);
+  bool from_web = false;
   for (const auto& row : login->trace)
-    if (row.check == "firewall" && !row.passed) saw_firewall_fail = true;
-  REQUIRE(saw_firewall_fail);
+    if (row.check == "firewall" && row.passed && row.detail.find("from web") != std::string::npos) from_web = true;
+  REQUIRE(from_web);
+  const Resolution* exfil = find_resolution(r, "exfil");
+  REQUIRE(exfil != nullptr);
+  REQUIRE(exfil->result.as_result().success);
+}
 
-  // login never succeeded, so the program's own `if` never reaches exfil.
+TEST_CASE("the attacker example is stopped by segmentation: deny(web, db, 3306) hides db even from web",
+          "[sim][e2e]") {
+  World world = build_front_door();
+  world.firewall_rules.push_back(FirewallRule{"web", "db", 3306, false});
+  SimRunResult r = run_program_sim(read_data("attacker_example.arena"), Role::Attacker, world, 1);
+  REQUIRE(r.ok);
+  REQUIRE(find_resolution(r, "pivot")->result.as_result().success);
+  const Resolution* inside = find_resolution(r, "scan", 1);
+  REQUIRE(inside != nullptr);
+  REQUIRE(inside->result.as_list().size() == 2); // web, fileserver: db's only port is denied from web
+
+  // find() comes back empty, so login has no host to reach.
+  const Resolution* login = find_resolution(r, "login");
+  REQUIRE(login != nullptr);
+  REQUIRE_FALSE(login->result.as_result().success);
+  REQUIRE_FALSE(login->trace.front().passed);
+  REQUIRE(login->trace.front().check == "reachable");
   REQUIRE(find_resolution(r, "exfil") == nullptr);
 }
 
