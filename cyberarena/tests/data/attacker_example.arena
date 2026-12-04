@@ -1,0 +1,17 @@
+main:
+  hosts = scan(dmz)
+  for h in hosts:
+    if h.open(80):
+      r = exploit(h, "http", sqli)
+      if r.success:
+        creds = loot(h)
+        db = find(hosts, "db")
+        if login(db, "mysql", creds).success:
+          exfil(db, "customers.db")
+        end
+      else:
+        log(r.reason)
+      end
+    end
+  end
+end

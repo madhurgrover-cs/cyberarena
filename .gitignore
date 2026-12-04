@@ -1,0 +1,33 @@
+# build output
+build/
+out/
+*.o
+*.obj
+*.a
+*.lib
+*.exe
+*.pdb
+*.ilk
+
+# CMake / CTest junk (for in-source or stray builds)
+CMakeCache.txt
+CMakeFiles/
+cmake_install.cmake
+CTestTestfile.cmake
+Testing/
+_deps/
+compile_commands.json
+CMakeUserPresets.json
+
+# editor / OS
+.vs/
+.vscode/*
+!.vscode/CLAUDE.md
+!.vscode/ROADMAP.md
+.idea/
+*.swp
+.DS_Store
+Thumbs.db
+
+# scratch
+scratchpad/

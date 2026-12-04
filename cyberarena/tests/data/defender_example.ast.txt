@@ -1,0 +1,104 @@
+Program
+  SetupBlock
+    ExprStmt
+      Call
+        callee:
+          Ident deny
+        args:
+          Ident internet
+          Ident db
+          Ident any
+    ExprStmt
+      Call
+        callee:
+          Ident allow
+        args:
+          Ident internet
+          Ident web
+          IntLit 80
+    ExprStmt
+      Call
+        callee:
+          Ident enable_logging
+        args:
+          Ident web
+          StrLit "http"
+    ExprStmt
+      Call
+        callee:
+          Ident plant_decoy
+        args:
+          Ident web
+          Ident creds
+    ExprStmt
+      Call
+        callee:
+          Ident backup
+        args:
+          Ident db
+  EventBlock on alert(e)
+    If
+      if:
+        cond:
+          Binary ==
+            Member .kind
+              Ident e
+            Ident decoy_used
+        body:
+          ExprStmt
+            Call
+              callee:
+                Ident block
+              args:
+                Member .source
+                  Ident e
+      elif:
+        cond:
+          Binary and
+            Binary ==
+              Member .kind
+                Ident e
+              Ident exploit_attempt
+            Binary >
+              Member .confidence
+                Ident e
+              IntLit 60
+        body:
+          Assign v
+            Call
+              callee:
+                Ident investigate
+              args:
+                Ident e
+          If
+            if:
+              cond:
+                Member .malicious
+                  Ident v
+              body:
+                ExprStmt
+                  Call
+                    callee:
+                      Ident patch
+                    args:
+                      Member .host
+                        Ident e
+                      Member .service
+                        Ident e
+  MainBlock
+    While
+      cond:
+        BoolLit true
+      body:
+        Assign r
+          Call
+            callee:
+              Ident inspect
+            args:
+              Ident db
+        ExprStmt
+          Call
+            callee:
+              Ident wait
+            args:
+              IntLit 20

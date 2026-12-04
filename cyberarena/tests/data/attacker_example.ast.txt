@@ -1,0 +1,75 @@
+Program
+  MainBlock
+    Assign hosts
+      Call
+        callee:
+          Ident scan
+        args:
+          Ident dmz
+    For h in
+      Ident hosts
+      body:
+        If
+          if:
+            cond:
+              Call
+                callee:
+                  Member .open
+                    Ident h
+                args:
+                  IntLit 80
+            body:
+              Assign r
+                Call
+                  callee:
+                    Ident exploit
+                  args:
+                    Ident h
+                    StrLit "http"
+                    Ident sqli
+              If
+                if:
+                  cond:
+                    Member .success
+                      Ident r
+                  body:
+                    Assign creds
+                      Call
+                        callee:
+                          Ident loot
+                        args:
+                          Ident h
+                    Assign db
+                      Call
+                        callee:
+                          Ident find
+                        args:
+                          Ident hosts
+                          StrLit "db"
+                    If
+                      if:
+                        cond:
+                          Member .success
+                            Call
+                              callee:
+                                Ident login
+                              args:
+                                Ident db
+                                StrLit "mysql"
+                                Ident creds
+                        body:
+                          ExprStmt
+                            Call
+                              callee:
+                                Ident exfil
+                              args:
+                                Ident db
+                                StrLit "customers.db"
+                else:
+                  ExprStmt
+                    Call
+                      callee:
+                        Ident log
+                      args:
+                        Member .reason
+                          Ident r

@@ -1,0 +1,25 @@
+setup:
+  deny(internet, db, any)
+  allow(internet, web, 80)
+  enable_logging(web, "http")
+  plant_decoy(web, creds)
+  backup(db)
+end
+
+on alert(e):
+  if e.kind == decoy_used:
+    block(e.source)
+  elif e.kind == exploit_attempt and e.confidence > 60:
+    v = investigate(e)
+    if v.malicious:
+      patch(e.host, e.service)
+    end
+  end
+end
+
+main:
+  while true:
+    r = inspect(db)
+    wait(20)
+  end
+end
